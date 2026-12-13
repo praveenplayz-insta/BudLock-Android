@@ -34,7 +34,11 @@ import java.util.concurrent.ConcurrentHashMap
  * Calls come from the main thread except GATT callbacks, which hop to the handler.
  */
 @SuppressLint("MissingPermission")
-class Engine(private val ctx: Context, private val status: (String) -> Unit) {
+class Engine(
+    private val ctx: Context,
+    private val status: (String) -> Unit,
+    private val onAccepted: () -> Unit,
+) {
 
     companion object {
         val SERVICE_UUID: UUID = UUID.fromString("b0d10c4b-6c0c-4b5e-9a3a-5d2f6b1d0001")
@@ -58,7 +62,7 @@ class Engine(private val ctx: Context, private val status: (String) -> Unit) {
     private val core = BudLockCore(
         random32 = { rng.nextInt().toLong() and 0xFFFFFFFFL },
         speakCode = { code -> speak(code) },
-        switchTo = { id -> say("A phone was accepted ($id)."); true },
+        switchTo = { _ -> handler.post { onAccepted() }; true },
     )
 
     private fun say(text: String) {
@@ -247,7 +251,7 @@ class Engine(private val ctx: Context, private val status: (String) -> Unit) {
             }
         } else {
             when (res) {
-                "OK" -> "Connected! The buds accepted this phone."
+                "OK" -> "Code accepted. The other phone is releasing the buds. In about 10 seconds, tap Bluetooth below and tap the buds."
                 "WRONG" -> "Wrong code. Try again."
                 "BLOCKED" -> "Too many wrong tries. Blocked for 10 minutes."
                 "EXPIRED" -> "The code expired. Tap Find buds and ask again."

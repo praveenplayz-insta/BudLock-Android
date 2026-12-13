@@ -15,7 +15,10 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.provider.Settings
 
 /**
  * Small foreground service. It waits quietly while Bluetooth is off and starts the
@@ -32,8 +35,10 @@ class ListenerService : Service() {
         const val ACT_CODE = "com.budlock.demo.CODE"
     }
 
+    private val handler = Handler(Looper.getMainLooper())
     private var engine: Engine? = null
     private var registered = false
+    private var releasing = false
     private var lastText = "Starting..."
 
     private val btReceiver = object : BroadcastReceiver() {
@@ -96,7 +101,7 @@ class ListenerService : Service() {
             return
         }
         try {
-            val e = Engine(this) { text -> post(text) }
+            val e = Engine(this, { text -> post(text) }, { onCodeAccepted() })
             engine = e
             e.start()
         } catch (ex: Exception) {
@@ -108,7 +113,33 @@ class ListenerService : Service() {
     private fun stopEngine() {
         engine?.stop()
         engine = null
-        post("Bluetooth is off. Waiting.")
+        if (releasing) {
+            post("Buds released. Bluetooth is off. Turn it on again when you want it back.")
+            releasing = false
+        } else {
+            post("Bluetooth is off. Waiting.")
+        }
+    }
+
+    /** Runs on the phone that holds the buds, after the other phone typed the right code. */
+    private fun onCodeAccepted() {
+        post("Code accepted. Turning Bluetooth off in 4 seconds so the buds can move to the other phone.")
+        handler.postDelayed({ releaseBuds() }, 4000)
+    }
+
+    private fun releaseBuds() {
+        val helper = BtOffService.instance
+        if (helper == null) {
+            post("Code accepted. Turn Bluetooth off yourself to release the buds. (The BudLock Bluetooth helper is not switched on.)")
+            return
+        }
+        releasing = true
+        helper.turnBluetoothOff { ok ->
+            if (!ok) {
+                releasing = false
+                post("Could not turn Bluetooth off automatically. Turn it off yourself to release the buds.")
+            }
+        }
     }
 
     fun onFind() {
@@ -143,6 +174,11 @@ class ListenerService : Service() {
             Intent(this, ActionReceiver::class.java).setAction(ACT_CODE),
             PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val btPi = PendingIntent.getActivity(
+            this, 3,
+            Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         val input = RemoteInput.Builder("code").setLabel("6-digit code").build()
         val findAction = Notification.Action.Builder(
             Icon.createWithResource(this, android.R.drawable.ic_menu_search), "Find buds", findPi
@@ -150,6 +186,9 @@ class ListenerService : Service() {
         val codeAction = Notification.Action.Builder(
             Icon.createWithResource(this, android.R.drawable.ic_menu_edit), "Enter code", codePi
         ).addRemoteInput(input).build()
+        val btAction = Notification.Action.Builder(
+            Icon.createWithResource(this, android.R.drawable.ic_menu_preferences), "Bluetooth", btPi
+        ).build()
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle("BudLock")
@@ -159,6 +198,7 @@ class ListenerService : Service() {
             .setOnlyAlertOnce(true)
             .addAction(findAction)
             .addAction(codeAction)
+            .addAction(btAction)
             .build()
     }
 }

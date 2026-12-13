@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="a11y_desc">Lets BudLock tap the Bluetooth switch for you after a code is accepted, so the buds can move to the other phone. It only looks for the Bluetooth switch.</string>
+</resources>

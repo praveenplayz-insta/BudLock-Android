@@ -9,7 +9,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 
-/** One-time setup screen: permissions and battery settings. Nothing else lives here. */
+/** One-time setup screen: permissions, Bluetooth helper and battery settings. */
 class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -17,9 +17,11 @@ class MainActivity : Activity() {
         val info = TextView(this).apply {
             text = "BudLock runs in the background while Bluetooth is on.\n\n" +
                 "1. Tap Allow and start, and accept every permission.\n" +
-                "2. Tap Battery settings and let BudLock run without limits.\n\n" +
-                "Then close this screen. Pull down the BudLock notification to use Find buds and Enter code.\n\n" +
-                "Demo only: it cannot lock real earbuds."
+                "2. Tap Battery settings and let BudLock run without limits.\n" +
+                "3. Only on the phone that holds the buds: tap Bluetooth helper and switch on BudLock Bluetooth helper. " +
+                "If the switch is greyed out: Settings, Apps, BudLock, three dots, Allow restricted settings.\n\n" +
+                "Then close this screen. Pull down the BudLock notification to use Find buds, Enter code and Bluetooth.\n\n" +
+                "Demo: after a correct code, the phone holding the buds turns its Bluetooth off so the other phone can connect."
             textSize = 16f
             setPadding(48, 64, 48, 32)
         }
@@ -33,11 +35,18 @@ class MainActivity : Activity() {
                 startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             }
         }
+        val helper = Button(this).apply {
+            text = "Bluetooth helper"
+            setOnClickListener {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+        }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(info)
             addView(allow)
             addView(battery)
+            addView(helper)
         })
     }
 
