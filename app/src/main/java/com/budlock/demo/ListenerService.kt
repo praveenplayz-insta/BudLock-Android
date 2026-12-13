@@ -34,7 +34,6 @@ class ListenerService : Service() {
         var instance: ListenerService? = null
         const val CHANNEL = "budlock"
         const val NOTE_ID = 1
-        const val ACT_FIND = "com.budlock.demo.FIND"
         const val ACT_CODE = "com.budlock.demo.CODE"
 
         /** How long Android's Allow / Deny question may stay open before we give up. */
@@ -208,9 +207,27 @@ class ListenerService : Service() {
         }
     }
 
-    fun onFind() {
+    // ---------- used by the Find buds picker screen ----------
+
+    fun startSearch(onList: (List<FoundBuds>) -> Unit, onDone: () -> Unit) {
         val e = engine
-        if (e == null) post("Bluetooth is off. Turn it on first.") else e.findBuds()
+        if (e == null) {
+            post("Bluetooth is off. Turn it on first.")
+            onDone()
+            return
+        }
+        e.onFound = onList
+        e.onSearchDone = onDone
+        e.search()
+    }
+
+    fun clearSearchListeners() {
+        engine?.onFound = null
+        engine?.onSearchDone = null
+    }
+
+    fun connectTo(address: String) {
+        engine?.connectTo(address)
     }
 
     fun onCode(typed: String?) {
@@ -230,9 +247,9 @@ class ListenerService : Service() {
     }
 
     private fun buildNote(text: String): Notification {
-        val findPi = PendingIntent.getBroadcast(
+        val findPi = PendingIntent.getActivity(
             this, 1,
-            Intent(this, ActionReceiver::class.java).setAction(ACT_FIND),
+            Intent(this, PickBudsActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val codePi = PendingIntent.getBroadcast(

@@ -36,13 +36,16 @@ import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
+/** One phone that is holding buds, as shown in the picker. */
+data class FoundBuds(val address: String, val name: String, val device: BluetoothDevice)
+
 /**
  * Every phone can act as the "buds" (GATT server that speaks a code) and as the
  * "new phone" (finds buds, asks for a code, sends the code back).
  *
  * Battery: the buds side (advertising, GATT server, text-to-speech) only runs while this phone
  * is actually connected to Bluetooth earbuds or a speaker. The new-phone side only scans when
- * you tap Find buds, for at most 10 seconds.
+ * you open the Find buds picker, for about 8 seconds.
  */
 @SuppressLint("MissingPermission")
 class Engine(
@@ -54,12 +57,18 @@ class Engine(
     companion object {
         val SERVICE_UUID: UUID = UUID.fromString("b0d10c4b-6c0c-4b5e-9a3a-5d2f6b1d0001")
         val CHAR_UUID: UUID = UUID.fromString("b0d10c4b-6c0c-4b5e-9a3a-5d2f6b1d0002")
-        private const val SCAN_TIMEOUT_MS = 10_000L
+        private const val SCAN_TIMEOUT_MS = 8_000L
+        private const val NAME_COMPANY_ID = 0xFFFF // reserved test id, carries the buds name
     }
 
     private val handler = Handler(Looper.getMainLooper())
     private val rng = SecureRandom()
     private val results = ConcurrentHashMap<String, String>()
+    private val found = LinkedHashMap<String, FoundBuds>()
+
+    /** Set by the picker screen while it is open. */
+    var onFound: ((List<FoundBuds>) -> Unit)? = null
+    var onSearchDone: (() -> Unit)? = null
 
     private var manager: BluetoothManager? = null
     private var adapter: BluetoothAdapter? = null
@@ -108,6 +117,8 @@ class Engine(
             rxRegistered = false
         }
         handler.removeCallbacksAndMessages(null)
+        onFound = null
+        onSearchDone = null
         stopScan()
         closeClient()
         stopBudsSide()
@@ -121,25 +132,34 @@ class Engine(
         }
     }
 
-    private fun budsConnected(): Boolean {
-        val am = ctx.getSystemService(AudioManager::class.java) ?: return false
+    /** The earbuds or speaker this phone is playing sound to, if any. */
+    private fun budsDevice(): AudioDeviceInfo? {
+        val am = ctx.getSystemService(AudioManager::class.java) ?: return null
         for (d in am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
             val t = d.type
-            if (t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) return true
-            if (Build.VERSION.SDK_INT >= 31 && t == AudioDeviceInfo.TYPE_BLE_HEADSET) return true
+            if (t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) return d
+            if (Build.VERSION.SDK_INT >= 31 && t == AudioDeviceInfo.TYPE_BLE_HEADSET) return d
         }
-        return false
+        return null
     }
 
     private fun refreshBuds() {
         if (adapter == null) return
-        val has = budsConnected()
+        val has = budsDevice() != null
         if (has && !budsOn) {
             startBudsSide()
         } else if (!has && budsOn) {
             stopBudsSide()
             say("Buds disconnected. Tap Find buds to connect to someone's buds.")
         }
+    }
+
+    /** The buds name, cut to fit in the small Bluetooth advertisement (24 bytes). */
+    private fun budsNameBytes(): ByteArray {
+        var name = budsDevice()?.productName?.toString()?.trim() ?: ""
+        if (name.isEmpty()) name = "Earbuds"
+        while (name.toByteArray(Charsets.UTF_8).size > 24) name = name.dropLast(1)
+        return name.toByteArray(Charsets.UTF_8)
     }
 
     private fun startBudsSide() {
@@ -168,7 +188,11 @@ class Engine(
             .setIncludeDeviceName(false)
             .addServiceUuid(ParcelUuid(SERVICE_UUID))
             .build()
-        adapter?.bluetoothLeAdvertiser?.startAdvertising(settings, data, advCb)
+        val scanResponse = AdvertiseData.Builder()
+            .setIncludeDeviceName(false)
+            .addManufacturerData(NAME_COMPANY_ID, budsNameBytes())
+            .build()
+        adapter?.bluetoothLeAdvertiser?.startAdvertising(settings, data, scanResponse, advCb)
         budsOn = true
         say("Buds are connected. Ready to hand them to another phone.")
     }
@@ -245,27 +269,31 @@ class Engine(
         }
     }
 
-    // ---------- new-phone side (only when you tap Find buds) ----------
+    // ---------- new-phone side (only while the Find buds picker is open) ----------
 
-    fun findBuds() {
+    /** One search of about 8 seconds. Results go to the picker as they arrive. */
+    fun search() {
         val scanner = adapter?.bluetoothLeScanner
         if (scanner == null) {
             status("Bluetooth is not ready.")
+            onSearchDone?.invoke()
             return
         }
+        stopScan()
         closeClient()
+        found.clear()
         val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()
         val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
         scanning = true
         scanner.startScan(listOf(filter), settings, scanCb)
-        status("Looking for buds...")
         handler.postDelayed(scanTimeout, SCAN_TIMEOUT_MS)
     }
 
     private val scanTimeout = Runnable {
         if (scanning) {
             stopScan()
-            status("No buds found. Tap Find buds to try again.")
+            if (found.isEmpty()) status("No buds found nearby. Is BudLock running on the phone that holds them?")
+            onSearchDone?.invoke()
         }
     }
 
@@ -282,11 +310,17 @@ class Engine(
 
     private val scanCb = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
+            val addr = result.device.address
+            val raw = result.scanRecord?.getManufacturerSpecificData(NAME_COMPANY_ID)
+            val name = if (raw != null && raw.isNotEmpty()) {
+                String(raw, Charsets.UTF_8)
+            } else {
+                "Unnamed buds (" + addr.takeLast(5) + ")"
+            }
             handler.post {
                 if (!scanning) return@post
-                stopScan()
-                status("Found buds. Connecting...")
-                gatt = result.device.connectGatt(ctx, false, gattCb, BluetoothDevice.TRANSPORT_LE)
+                found[addr] = FoundBuds(addr, name, result.device)
+                onFound?.invoke(found.values.toList())
             }
         }
 
@@ -294,6 +328,18 @@ class Engine(
             scanning = false
             say("Scan failed ($errorCode).")
         }
+    }
+
+    /** Connect to the buds the person tapped in the picker, and ask for a code. */
+    fun connectTo(address: String) {
+        val f = found[address]
+        if (f == null) {
+            status("That phone is no longer listed. Tap Find buds to search again.")
+            return
+        }
+        stopScan()
+        status("Connecting to " + f.name + "...")
+        gatt = f.device.connectGatt(ctx, false, gattCb, BluetoothDevice.TRANSPORT_LE)
     }
 
     fun submitCode(code: String) {
@@ -353,7 +399,7 @@ class Engine(
         override fun onServicesDiscovered(g: BluetoothGatt, st: Int) {
             if (st == BluetoothGatt.GATT_SUCCESS && g.getService(SERVICE_UUID) != null) {
                 handler.post {
-                    status("Found buds. Asking for a code...")
+                    status("Connected. Asking for a code...")
                     send("R")
                 }
             } else {
