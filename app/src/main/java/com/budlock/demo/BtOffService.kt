@@ -1,8 +1,13 @@
 package com.budlock.demo
 
 import android.accessibilityservice.AccessibilityService
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -10,11 +15,15 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 
 /**
- * Optional helper. After a code is accepted it turns this phone's Bluetooth off, so the buds
- * are released and the other phone can connect. Android does not let normal apps do this.
- * First try: open Quick Settings and tap the Bluetooth tile.
- * Second try: open Bluetooth settings and tap the switch that is labelled Bluetooth.
- * It checks the real Bluetooth state afterwards, so it knows if it worked.
+ * Optional helper with two jobs.
+ * 1. Wake-up: Android does not tell a stopped app that Bluetooth turned on, but it keeps an
+ *    enabled accessibility service alive. So this service listens for Bluetooth turning on
+ *    and starts the BudLock listener. While Bluetooth is off, nothing else is running.
+ * 2. Release: after a code is accepted it turns this phone's Bluetooth off, so the buds are
+ *    released and the other phone can connect.
+ *    First try: open Quick Settings and tap the Bluetooth tile.
+ *    Second try: open Bluetooth settings and tap the switch that is labelled Bluetooth.
+ *    It checks the real Bluetooth state afterwards, so it knows if it worked.
  */
 class BtOffService : AccessibilityService() {
 
@@ -26,9 +35,35 @@ class BtOffService : AccessibilityService() {
     private val handler = Handler(Looper.getMainLooper())
     private var done: ((Boolean) -> Unit)? = null
     private var tries = 0
+    private var rxRegistered = false
+
+    private val stateRx = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            if (i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1) == BluetoothAdapter.STATE_ON) {
+                startListener()
+            }
+        }
+    }
+
+    private fun startListener() {
+        if (!Perms.has(this)) return
+        try {
+            startForegroundService(Intent(this, ListenerService::class.java))
+        } catch (e: Exception) {
+            // Android refused. Opening the BudLock app starts it.
+        }
+    }
 
     override fun onServiceConnected() {
         instance = this
+        val f = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(stateRx, f, Context.RECEIVER_EXPORTED)
+        } else {
+            registerReceiver(stateRx, f)
+        }
+        rxRegistered = true
+        if (btOn()) startListener()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -37,6 +72,10 @@ class BtOffService : AccessibilityService() {
 
     override fun onUnbind(intent: Intent?): Boolean {
         instance = null
+        if (rxRegistered) {
+            runCatching { unregisterReceiver(stateRx) }
+            rxRegistered = false
+        }
         return super.onUnbind(intent)
     }
 

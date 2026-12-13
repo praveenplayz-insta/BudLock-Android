@@ -15,13 +15,14 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val info = TextView(this).apply {
-            text = "BudLock runs in the background while Bluetooth is on.\n\n" +
+            text = "BudLock only runs while Bluetooth is on.\n\n" +
                 "1. Tap Allow and start, and accept every permission.\n" +
                 "2. Tap Battery settings and let BudLock run without limits.\n" +
-                "3. Only on the phone that holds the buds: tap Bluetooth helper and switch on BudLock Bluetooth helper. " +
+                "3. Tap Bluetooth helper and switch on BudLock Bluetooth helper (on both phones). " +
+                "It starts BudLock when Bluetooth turns on, and on the phone that holds the buds it turns Bluetooth off after a correct code. " +
                 "If the switch is greyed out: Settings, Apps, BudLock, three dots, Allow restricted settings.\n\n" +
                 "Then close this screen. Pull down the BudLock notification to use Find buds, Enter code and Bluetooth.\n\n" +
-                "Demo: after a correct code, the phone holding the buds turns its Bluetooth off so the other phone can connect."
+                "Demo: it cannot lock real earbuds."
             textSize = 16f
             setPadding(48, 64, 48, 32)
         }

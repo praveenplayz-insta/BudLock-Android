@@ -21,8 +21,10 @@ import android.os.Looper
 import android.provider.Settings
 
 /**
- * Small foreground service. It waits quietly while Bluetooth is off and starts the
- * BudLock engine when Bluetooth turns on. Android requires its notification.
+ * Small foreground service. With the Bluetooth helper switched on, this service exists only
+ * while Bluetooth is on: the helper starts it when Bluetooth turns on, and it stops itself
+ * when Bluetooth turns off. Without the helper it stays and waits (Android gives apps no
+ * other way to hear that Bluetooth turned on).
  */
 class ListenerService : Service() {
 
@@ -45,10 +47,17 @@ class ListenerService : Service() {
         override fun onReceive(c: Context, i: Intent) {
             when (i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)) {
                 BluetoothAdapter.STATE_ON -> startEngine()
-                BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> stopEngine()
+                BluetoothAdapter.STATE_TURNING_OFF -> haltEngine()
+                BluetoothAdapter.STATE_OFF -> {
+                    haltEngine()
+                    onBluetoothOff()
+                }
             }
         }
     }
+
+    private fun btOn(): Boolean =
+        getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true
 
     override fun onCreate() {
         super.onCreate()
@@ -75,8 +84,12 @@ class ListenerService : Service() {
             registerReceiver(btReceiver, filter)
         }
         registered = true
-        val adapter = getSystemService(BluetoothManager::class.java)?.adapter
-        if (adapter != null && adapter.isEnabled) startEngine() else post("Bluetooth is off. Waiting.")
+        if (btOn()) {
+            startEngine()
+        } else {
+            post("Bluetooth is off. Waiting.")
+            onBluetoothOff()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
@@ -84,6 +97,7 @@ class ListenerService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
         if (registered) {
             unregisterReceiver(btReceiver)
             registered = false
@@ -110,12 +124,20 @@ class ListenerService : Service() {
         }
     }
 
-    private fun stopEngine() {
+    private fun haltEngine() {
         engine?.stop()
         engine = null
+    }
+
+    /** Bluetooth is fully off. With the helper on, this service is not needed until it turns on. */
+    private fun onBluetoothOff() {
+        val helperOn = BtOffService.instance != null
         if (releasing) {
-            post("Buds released. Bluetooth is off. Turn it on again when you want it back.")
+            post("Buds released. Bluetooth is off. Switch it on again when you want it back.")
             releasing = false
+            if (helperOn) handler.postDelayed({ if (!btOn()) stopSelf() }, 60_000)
+        } else if (helperOn) {
+            stopSelf()
         } else {
             post("Bluetooth is off. Waiting.")
         }

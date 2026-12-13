@@ -1,6 +1,7 @@
 package com.budlock.demo
 
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
@@ -9,6 +10,7 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattServer
 import android.bluetooth.BluetoothGattServerCallback
 import android.bluetooth.BluetoothGattService
+import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.AdvertiseCallback
@@ -18,7 +20,13 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
@@ -31,7 +39,10 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Every phone can act as the "buds" (GATT server that speaks a code) and as the
  * "new phone" (finds buds, asks for a code, sends the code back).
- * Calls come from the main thread except GATT callbacks, which hop to the handler.
+ *
+ * Battery: the buds side (advertising, GATT server, text-to-speech) only runs while this phone
+ * is actually connected to Bluetooth earbuds or a speaker. The new-phone side only scans when
+ * you tap Find buds, for at most 10 seconds.
  */
 @SuppressLint("MissingPermission")
 class Engine(
@@ -50,9 +61,12 @@ class Engine(
     private val rng = SecureRandom()
     private val results = ConcurrentHashMap<String, String>()
 
+    private var manager: BluetoothManager? = null
     private var adapter: BluetoothAdapter? = null
     private var server: BluetoothGattServer? = null
     private var tts: TextToSpeech? = null
+    private var budsOn = false
+    private var rxRegistered = false
 
     @Volatile private var ttsReady = false
     @Volatile private var gatt: BluetoothGatt? = null
@@ -69,11 +83,67 @@ class Engine(
         handler.post { status(text) }
     }
 
-    // ---------- buds side ----------
+    // ---------- start / stop ----------
 
     fun start() {
         val mgr = ctx.getSystemService(BluetoothManager::class.java) ?: return
+        manager = mgr
         adapter = mgr.adapter
+        val f = IntentFilter()
+        f.addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+        f.addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
+        if (Build.VERSION.SDK_INT >= 33) {
+            ctx.registerReceiver(connRx, f, Context.RECEIVER_EXPORTED)
+        } else {
+            ctx.registerReceiver(connRx, f)
+        }
+        rxRegistered = true
+        refreshBuds()
+        if (!budsOn) say("Bluetooth is on. Tap Find buds to connect to someone's buds.")
+    }
+
+    fun stop() {
+        if (rxRegistered) {
+            runCatching { ctx.unregisterReceiver(connRx) }
+            rxRegistered = false
+        }
+        handler.removeCallbacksAndMessages(null)
+        stopScan()
+        closeClient()
+        stopBudsSide()
+    }
+
+    // ---------- buds side (only while earbuds are connected) ----------
+
+    private val connRx = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            handler.postDelayed({ refreshBuds() }, 1500)
+        }
+    }
+
+    private fun budsConnected(): Boolean {
+        val am = ctx.getSystemService(AudioManager::class.java) ?: return false
+        for (d in am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            val t = d.type
+            if (t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) return true
+            if (Build.VERSION.SDK_INT >= 31 && t == AudioDeviceInfo.TYPE_BLE_HEADSET) return true
+        }
+        return false
+    }
+
+    private fun refreshBuds() {
+        if (adapter == null) return
+        val has = budsConnected()
+        if (has && !budsOn) {
+            startBudsSide()
+        } else if (!has && budsOn) {
+            stopBudsSide()
+            say("Buds disconnected. Tap Find buds to connect to someone's buds.")
+        }
+    }
+
+    private fun startBudsSide() {
+        val mgr = manager ?: return
         tts = TextToSpeech(ctx) { s -> ttsReady = (s == TextToSpeech.SUCCESS) }
         val srv = mgr.openGattServer(ctx, serverCb)
         server = srv
@@ -90,7 +160,7 @@ class Engine(
         svc.addCharacteristic(ch)
         srv.addService(svc)
         val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_POWER)
             .setConnectable(true)
             .setTimeout(0)
             .build()
@@ -99,19 +169,19 @@ class Engine(
             .addServiceUuid(ParcelUuid(SERVICE_UUID))
             .build()
         adapter?.bluetoothLeAdvertiser?.startAdvertising(settings, data, advCb)
-        say("Ready. Tap Find buds to connect to someone's buds.")
+        budsOn = true
+        say("Buds are connected. Ready to hand them to another phone.")
     }
 
-    fun stop() {
-        stopScan()
+    private fun stopBudsSide() {
+        if (!budsOn && server == null && tts == null) return
         runCatching { adapter?.bluetoothLeAdvertiser?.stopAdvertising(advCb) }
-        runCatching { gatt?.close() }
-        gatt = null
         runCatching { server?.close() }
         server = null
         runCatching { tts?.shutdown() }
         tts = null
         ttsReady = false
+        budsOn = false
         results.clear()
     }
 
@@ -175,7 +245,7 @@ class Engine(
         }
     }
 
-    // ---------- new-phone side ----------
+    // ---------- new-phone side (only when you tap Find buds) ----------
 
     fun findBuds() {
         val scanner = adapter?.bluetoothLeScanner
@@ -183,8 +253,7 @@ class Engine(
             status("Bluetooth is not ready.")
             return
         }
-        runCatching { gatt?.close() }
-        gatt = null
+        closeClient()
         val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()
         val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
         scanning = true
@@ -204,6 +273,11 @@ class Engine(
         scanning = false
         handler.removeCallbacks(scanTimeout)
         runCatching { adapter?.bluetoothLeScanner?.stopScan(scanCb) }
+    }
+
+    private fun closeClient() {
+        runCatching { gatt?.close() }
+        gatt = null
     }
 
     private val scanCb = object : ScanCallback() {
@@ -259,6 +333,9 @@ class Engine(
                 else -> "Result: $res"
             }
         }
+        // Close the link when the exchange is over, so nothing stays connected.
+        val finished = if (lastSent == 'R') res != "OK" else res != "WRONG"
+        if (finished) closeClient()
         say(msg)
     }
 
