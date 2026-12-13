@@ -19,6 +19,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
+import android.widget.Toast
 
 /**
  * Small foreground service. With the Bluetooth helper switched on, this service exists only
@@ -35,6 +36,12 @@ class ListenerService : Service() {
         const val NOTE_ID = 1
         const val ACT_FIND = "com.budlock.demo.FIND"
         const val ACT_CODE = "com.budlock.demo.CODE"
+
+        /** How long Android's Allow / Deny question may stay open before we give up. */
+        const val ALLOW_WAIT_SECONDS = 20
+
+        /** Pause between method 1 being refused and method 2 starting. */
+        const val GAP_MS = 6_000L
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -145,14 +152,17 @@ class ListenerService : Service() {
 
     /** Runs on the phone that holds the buds, after the other phone typed the right code. */
     private fun onCodeAccepted() {
-        post("Code accepted. Turning Bluetooth off in 4 seconds so the buds can move to the other phone.")
+        post("Code accepted. In 4 seconds Android will ask to turn Bluetooth off. Tap Allow to hand the buds to the other phone.")
         handler.postDelayed({ releaseBuds() }, 4000)
     }
 
     /**
-     * First choice: call Bluetooth off directly. Android only allows this for apps built for
-     * Android 12 or older, which is why this app targets 31. If Android refuses, use the
-     * Bluetooth helper that taps the screen.
+     * Two separate methods, never at the same time.
+     * Method 1 (direct): ask Android to turn Bluetooth off. Android may show its own Allow / Deny
+     *   question. We wait for the answer. If you tap Deny or ignore it, nothing else happens.
+     * Method 2 (backup, screen tapping): used only if Android refuses method 1 outright, and only
+     *   after a pause.
+     * Method 1 works only because this app is built for Android 12 (target 31).
      */
     @Suppress("DEPRECATION")
     private fun releaseBuds() {
@@ -163,18 +173,31 @@ class ListenerService : Service() {
         } catch (e: SecurityException) {
             false
         }
-        if (started) {
-            handler.postDelayed({ if (btOn()) touchRelease() }, 4000)
-        } else {
-            touchRelease()
+        if (!started) {
+            post("Android refused the direct way. Starting the backup (screen tapping) in 6 seconds. Keep this phone unlocked.")
+            handler.postDelayed({ touchRelease() }, GAP_MS)
+            return
         }
+        post("Android may now ask to turn Bluetooth off. Tap Allow to hand the buds to the other phone, or Deny to keep them.")
+        Toast.makeText(this, "BudLock: tap Allow to hand the buds to the other phone.", Toast.LENGTH_LONG).show()
+        waitForOff(ALLOW_WAIT_SECONDS)
+    }
+
+    private fun waitForOff(secondsLeft: Int) {
+        if (!btOn()) return // Bluetooth is turning off; the state receiver takes it from here
+        if (secondsLeft <= 0) {
+            releasing = false
+            post("Bluetooth stayed on, so the buds were not handed over. Nothing else was tried.")
+            return
+        }
+        handler.postDelayed({ waitForOff(secondsLeft - 1) }, 1000)
     }
 
     private fun touchRelease() {
         val helper = BtOffService.instance
         if (helper == null) {
             releasing = false
-            post("Code accepted. Turn Bluetooth off yourself to release the buds. (Android refused the direct way and the BudLock Bluetooth helper is not switched on.)")
+            post("Turn Bluetooth off yourself to hand over the buds. (Android refused the direct way and the BudLock Bluetooth helper is not switched on.)")
             return
         }
         helper.turnBluetoothOff { ok ->

@@ -13,8 +13,8 @@ android {
         // Deliberately 31 (Android 12): Android 13+ only lets apps built for Android 12 or older
         // call BluetoothAdapter.disable(). BudLock uses it to release the buds after a correct code.
         targetSdk = 31
-        versionCode = 3
-        versionName = "0.3"
+        versionCode = 4
+        versionName = "0.4"
     }
 
     compileOptions {
