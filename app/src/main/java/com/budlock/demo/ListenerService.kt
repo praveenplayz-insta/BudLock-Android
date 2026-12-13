@@ -149,13 +149,34 @@ class ListenerService : Service() {
         handler.postDelayed({ releaseBuds() }, 4000)
     }
 
+    /**
+     * First choice: call Bluetooth off directly. Android only allows this for apps built for
+     * Android 12 or older, which is why this app targets 31. If Android refuses, use the
+     * Bluetooth helper that taps the screen.
+     */
+    @Suppress("DEPRECATION")
     private fun releaseBuds() {
+        releasing = true
+        val adapter = getSystemService(BluetoothManager::class.java)?.adapter
+        val started = try {
+            adapter != null && adapter.disable()
+        } catch (e: SecurityException) {
+            false
+        }
+        if (started) {
+            handler.postDelayed({ if (btOn()) touchRelease() }, 4000)
+        } else {
+            touchRelease()
+        }
+    }
+
+    private fun touchRelease() {
         val helper = BtOffService.instance
         if (helper == null) {
-            post("Code accepted. Turn Bluetooth off yourself to release the buds. (The BudLock Bluetooth helper is not switched on.)")
+            releasing = false
+            post("Code accepted. Turn Bluetooth off yourself to release the buds. (Android refused the direct way and the BudLock Bluetooth helper is not switched on.)")
             return
         }
-        releasing = true
         helper.turnBluetoothOff { ok ->
             if (!ok) {
                 releasing = false
